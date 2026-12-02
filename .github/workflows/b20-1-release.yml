@@ -1,0 +1,115 @@
+name: B20.1 permanent Windows installer release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/b20-1-release.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  windows-b20-1-release:
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify B20.1 approved code baseline
+        shell: pwsh
+        run: |
+          $baseline = 'd3331cc2a2c753d159ce5a60431db3aeac446227'
+          git diff --exit-code $baseline HEAD -- src electron scripts installer tests package.json package-lock.json
+          if ($LASTEXITCODE -ne 0) { throw 'App code changed after B20.1 approval. Refusing to publish.' }
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npm test
+      - run: npm run preview:export
+      - name: Verify approved preview reproducibility
+        shell: pwsh
+        run: |
+          git diff --exit-code -- preview.html
+          if ($LASTEXITCODE -ne 0) { throw 'Generated preview differs from committed version.' }
+      - name: Prepare full Windows desktop-pet payload
+        run: node scripts/package-windows-qa.mjs
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress --yes --limit-output
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
+          if (!(Test-Path $compiler)) { throw 'Inno Setup 6 missing' }
+      - name: Build versioned B20.1 installer EXE
+        shell: pwsh
+        run: |
+          $iss = Get-Content 'installer/castle-pet-b19.iss' -Raw
+          foreach ($fragment in @('#define PetVersion "0.19.0"', 'AppVerName=Castle Desktop Pet B-19', 'OutputBaseFilename=CastlePet-B19-Setup-x64')) {
+            if (!$iss.Contains($fragment)) { throw "Unexpected installer baseline: $fragment" }
+          }
+          $iss = $iss.Replace('#define PetVersion "0.19.0"', '#define PetVersion "0.20.1"')
+          $iss = $iss.Replace('AppVerName=Castle Desktop Pet B-19', 'AppVerName=Castle Desktop Pet B-20.1')
+          $iss = $iss.Replace('OutputBaseFilename=CastlePet-B19-Setup-x64', 'OutputBaseFilename=CastlePet-B20.1-Setup-x64')
+          $iss | Set-Content -Path 'installer/castle-pet-b20-1-release.iss' -Encoding utf8
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
+          & $compiler 'installer/castle-pet-b20-1-release.iss'
+          if ($LASTEXITCODE -ne 0) { throw 'B20.1 installer compilation failed' }
+          if (!(Test-Path 'dist-release/CastlePet-B20.1-Setup-x64.exe')) { throw 'B20.1 EXE missing' }
+      - name: Verify EXE installs and the installed app starts
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path 'dist-release/CastlePet-B20.1-Setup-x64.exe').Path
+          $dest = Join-Path $env:RUNNER_TEMP 'CastlePetB201Install'
+          $proc = Start-Process -FilePath $exe -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=$dest") -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw "Installer failed: $($proc.ExitCode)" }
+          foreach ($part in @('CastlePet.exe','runtime/electron.exe','runtime/resources/app/dist/index.html','runtime/resources/app/dist-electron/main.cjs','runtime/resources/app/castle-runtime.json')) {
+            if (!(Test-Path (Join-Path $dest $part))) { throw "Installed file missing: $part" }
+          }
+          $report = Join-Path $env:RUNNER_TEMP 'b20-1-installed-launch.json'
+          $launcher = Start-Process -FilePath (Join-Path $dest 'CastlePet.exe') -ArgumentList @('--qa-plain-report',"`"$report`"") -PassThru
+          if (!$launcher.WaitForExit(60000)) { $launcher.Kill(); throw 'Installed app launch timed out' }
+          if (!(Test-Path $report)) { throw 'Installed app launch report missing' }
+          $qa = Get-Content $report -Raw | ConvertFrom-Json
+          if ($launcher.ExitCode -ne 0 -or !$qa.passed) { throw 'Installed B20.1 EXE launch verification failed' }
+      - name: Generate release notes and SHA256
+        shell: pwsh
+        run: |
+          $exe = 'dist-release/CastlePet-B20.1-Setup-x64.exe'
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  CastlePet-B20.1-Setup-x64.exe" | Set-Content 'dist-release/SHA256SUMS-B20.1.txt' -Encoding ascii
+          @'
+          Castle Desktop Pet - B20.1 (Windows x64)
+
+          B20.1 is the approved desktop-pet baseline built from PR #20.
+          - Manual pose selections no longer close the right-click menu; consecutive poses are supported.
+          - Mustang and blue blouson skin buttons are directly in the Basic menu tab.
+          - Existing approved art, dialogue and behavior preferences remain intact.
+          - Includes earlier B19 drag-size protection, favorite poses/dialogues, position lock, and Windows events.
+
+          The local MP3 music player (B21) is NOT included in this release.
+          This single EXE installs for the current Windows user without admin privileges.
+          No ZIP extraction or separate Electron/Node installation required.
+          The EXE is unsigned; Windows SmartScreen may display a warning.
+          '@ | Set-Content 'dist-release/RELEASE_NOTES_B20.1.md' -Encoding utf8
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CastlePet-B20.1-Installer-QA-Copy
+          path: |
+            dist-release/CastlePet-B20.1-Setup-x64.exe
+            dist-release/SHA256SUMS-B20.1.txt
+            dist-release/RELEASE_NOTES_B20.1.md
+          if-no-files-found: error
+          retention-days: 30
+      - name: Publish permanent GitHub Release v0.20.1
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = 'v0.20.1'
+          if (gh release view $tag --repo $env:GITHUB_REPOSITORY 2>$null) {
+            throw 'B20.1 release already exists; will not overwrite existing immutable release.'
+          }
+          gh release create $tag 'dist-release/CastlePet-B20.1-Setup-x64.exe' 'dist-release/SHA256SUMS-B20.1.txt' --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title 'Castle Desktop Pet B-20.1 - Akila' --notes-file 'dist-release/RELEASE_NOTES_B20.1.md' --latest
+          if ($LASTEXITCODE -ne 0) { throw 'GitHub B20.1 Release publishing failed' }
